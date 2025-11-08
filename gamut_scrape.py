@@ -59,6 +59,37 @@ def slug(s: str) -> str:
     s = re.sub(r"\s+", " ", s)
     return s or "untitled"
 
+def truncate_filename(filename: str, max_length: int = 200) -> str:
+    """
+    Truncate a filename to a maximum length while preserving the extension.
+    Keeps the start and end of the filename for readability.
+    """
+    if len(filename) <= max_length:
+        return filename
+    
+    # Separate name and extension
+    parts = filename.rsplit('.', 1)
+    if len(parts) == 2:
+        name, ext = parts
+        ext = '.' + ext
+    else:
+        name = filename
+        ext = ''
+    
+    # Calculate how much space we have for the name
+    available_length = max_length - len(ext) - 3  # 3 for '...'
+    
+    if available_length <= 0:
+        # Extension itself is too long, just truncate everything
+        return filename[:max_length]
+    
+    # Keep more from the start (70%) and less from the end (30%)
+    start_length = int(available_length * 0.7)
+    end_length = available_length - start_length
+    
+    truncated = name[:start_length] + "..." + name[-end_length:] if end_length > 0 else name[:start_length] + "..."
+    return truncated + ext
+
 def ensure_dir(p: pathlib.Path):
     p.mkdir(parents=True, exist_ok=True)
 
@@ -66,34 +97,53 @@ def init_driver():
     opts = uc.ChromeOptions()
     if HEADLESS:
         opts.add_argument("--headless=new")
-    opts.add_argument("--disable-blink-features=AutomationControlled")
+    
+    # Simplified options that work better with newer Chrome versions
     opts.add_argument("--no-sandbox")
-    opts.add_argument("--disable-gpu")
-    opts.add_argument("--window-size=1280,900")
     opts.add_argument("--disable-dev-shm-usage")
-    opts.add_argument("--disable-web-security")
-    opts.add_argument("--disable-features=VizDisplayCompositor")
+    opts.add_argument("--window-size=1280,900")
     
-    # Set user agent to look more like a regular browser
-    opts.add_argument("user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-    
-    driver = uc.Chrome(options=opts, version_main=None)
-    driver.set_page_load_timeout(60)
-    
-    # Additional stealth measures (if supported)
+    # Try to initialize the driver with better error handling
     try:
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": """
-                Object.defineProperty(navigator, 'webdriver', {
-                    get: () => undefined
-                })
-            """
-        })
-    except Exception:
-        # CDP command might not work in headless mode or with some Chrome versions
-        pass
-    
-    return driver
+        # Let undetected_chromedriver auto-detect the Chrome version
+        print("Initializing Chrome browser...")
+        driver = uc.Chrome(options=opts, use_subprocess=True, driver_executable_path=None)
+        driver.set_page_load_timeout(60)
+        
+        # Give the browser a moment to fully initialize
+        time.sleep(2)
+        
+        # Navigate to a simple page first to "warm up" the browser
+        # This prevents the crash that happens with Chrome 142 on first navigation
+        print("Warming up browser...")
+        driver.get("about:blank")
+        time.sleep(1)
+        
+        # Additional stealth measures (if supported)
+        try:
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": """
+                    Object.defineProperty(navigator, 'webdriver', {
+                        get: () => undefined
+                    })
+                """
+            })
+        except Exception:
+            # CDP command might not work in headless mode or with some Chrome versions
+            pass
+        
+        return driver
+    except Exception as e:
+        print(f"Error initializing Chrome driver: {e}")
+        print("\nTrying alternative initialization method...")
+        # Fallback: try without use_subprocess
+        driver = uc.Chrome(options=opts)
+        driver.set_page_load_timeout(60)
+        time.sleep(2)
+        # Warm up with simple page
+        driver.get("about:blank")
+        time.sleep(1)
+        return driver
 
 def find_meeting_elements_with_selenium(driver):
     """
@@ -320,24 +370,72 @@ def main():
     # Load configuration
     config = load_config("CUSD")
     site_id = config["gamutId"]
-    lookback_period_str = config["lookbackPeriod"]
     
-    # Calculate date range from lookback period
-    lookback_delta = parse_lookback_period(lookback_period_str)
-    cutoff = (datetime.today() - lookback_delta).date()
-    
-    print(f"Using Gamut site ID: {site_id}")
-    print(f"Looking back: {lookback_period_str} (from {cutoff} onwards)")
+    # Determine date range from config
+    if "lookbackStartDate" in config and config["lookbackStartDate"]:
+        # Use explicit start date as the upper bound (latest date)
+        upper_bound = datetime.strptime(config["lookbackStartDate"], "%Y-%m-%d").date()
+        
+        # Use lookback period to determine lower bound (earliest date)
+        if "lookbackPeriod" in config and config["lookbackPeriod"]:
+            lookback_delta = parse_lookback_period(config["lookbackPeriod"])
+            lower_bound = upper_bound - lookback_delta
+        else:
+            # No lookback period specified, use a large default (6 years)
+            lower_bound = upper_bound - timedelta(days=365 * 6)
+        
+        print(f"Using Gamut site ID: {site_id}")
+        print(f"Date range: {lower_bound} to {upper_bound}")
+    else:
+        # Fall back to lookback period from today
+        lookback_period_str = config["lookbackPeriod"]
+        lookback_delta = parse_lookback_period(lookback_period_str)
+        upper_bound = datetime.today().date()
+        lower_bound = upper_bound - lookback_delta
+        print(f"Using Gamut site ID: {site_id}")
+        print(f"Looking back: {lookback_period_str} (from {lower_bound} to {upper_bound})")
     
     LISTING_URL = f"{BASE}SB_Meetings/SB_MeetingListing.aspx?S={site_id}"
     ensure_dir(OUT_DIR)
 
     driver = init_driver()
     try:
+        # Verify driver is working
+        print(f"\nVerifying browser is ready...")
+        try:
+            _ = driver.window_handles
+            print(f"✓ Browser initialized successfully")
+        except Exception as e:
+            print(f"✗ Browser initialization failed: {e}")
+            print(f"\nTip: Try updating undetected-chromedriver: pip install --upgrade undetected-chromedriver")
+            raise
+        
         # Load listing; try to reveal older entries by scrolling.
         print(f"\nLoading meeting listing page...")
-        driver.get(LISTING_URL)
-        WebDriverWait(driver, WAIT_SECS).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+        print(f"URL: {LISTING_URL}")
+        
+        # Retry navigation with exponential backoff (Chrome 142 compatibility)
+        max_retries = 3
+        for attempt in range(1, max_retries + 1):
+            try:
+                driver.get(LISTING_URL)
+                WebDriverWait(driver, WAIT_SECS).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+                print(f"✓ Page loaded successfully")
+                break
+            except Exception as nav_error:
+                if attempt < max_retries:
+                    print(f"⚠️  Navigation attempt {attempt} failed: {nav_error}")
+                    print(f"   Retrying in {attempt * 2} seconds...")
+                    time.sleep(attempt * 2)
+                    # Re-warm the browser
+                    try:
+                        driver.get("about:blank")
+                        time.sleep(1)
+                    except:
+                        pass
+                else:
+                    print(f"✗ All navigation attempts failed")
+                    raise
         
         # Wait for page to fully load
         print("Waiting for page to fully load (5 seconds)...")
@@ -416,12 +514,20 @@ def main():
                 mt_title = slug(page_title)
                 mt_date = extract_date_from_meeting_page(soup)
                 
-                if mt_date and mt_date < cutoff:
-                    print(f"  ⏭  Meeting date ({mt_date}) is before cutoff ({cutoff})")
+                # Check if meeting is too old (before lower bound)
+                if mt_date and mt_date < lower_bound:
+                    print(f"  ⏭  Meeting date ({mt_date}) is before lower bound ({lower_bound})")
                     print(f"\n⏹  Stopping - meetings are in reverse chronological order, remaining meetings will also be old")
                     driver.back()
                     time.sleep(1)
                     break
+                
+                # Check if meeting is after upper bound (after lookbackStartDate) - skip but continue
+                if mt_date and mt_date > upper_bound:
+                    print(f"  ⏭  Meeting date ({mt_date}) is after upper bound ({upper_bound}) - skipping")
+                    driver.back()
+                    time.sleep(1)
+                    continue
 
                 date_label = mt_date.strftime("%Y-%m-%d") if mt_date else "undated"
                 year = mt_date.strftime("%Y") if mt_date else "unknown"
@@ -536,6 +642,9 @@ def main():
                         # Slugify the title for use in filename
                         safe_title = slug(item_title)
                         tail = f"{safe_title} - {tail}"
+                    
+                    # Truncate filename to avoid "File name too long" errors
+                    tail = truncate_filename(tail, max_length=200)
                     
                     dest = att_folder / tail
                     if dest.exists():

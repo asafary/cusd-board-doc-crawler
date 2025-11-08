@@ -2,6 +2,7 @@
     "CUSD": {
         "boardDocsId": "A4EP6J588C05",
         "gamutId": "36031664",
-        "lookbackPeriod": "9d"
+        "lookbackStartDate": "2025-09-20",
+        "lookbackPeriod": "5m"
     }
 }

@@ -51,6 +51,37 @@ def slug(s: str) -> str:
     s = re.sub(r"\s+", " ", s)
     return s
 
+def truncate_filename(filename: str, max_length: int = 200) -> str:
+    """
+    Truncate a filename to a maximum length while preserving the extension.
+    Keeps the start and end of the filename for readability.
+    """
+    if len(filename) <= max_length:
+        return filename
+    
+    # Separate name and extension
+    parts = filename.rsplit('.', 1)
+    if len(parts) == 2:
+        name, ext = parts
+        ext = '.' + ext
+    else:
+        name = filename
+        ext = ''
+    
+    # Calculate how much space we have for the name
+    available_length = max_length - len(ext) - 3  # 3 for '...'
+    
+    if available_length <= 0:
+        # Extension itself is too long, just truncate everything
+        return filename[:max_length]
+    
+    # Keep more from the start (70%) and less from the end (30%)
+    start_length = int(available_length * 0.7)
+    end_length = available_length - start_length
+    
+    truncated = name[:start_length] + "..." + name[-end_length:] if end_length > 0 else name[:start_length] + "..."
+    return truncated + ext
+
 def get_meetings(committee_id):
     """Return list of dicts: {meetingID, date (YYYYMMDD), unid}"""
     url = f"{BASE}/BD-GetMeetingsList?open"
@@ -138,14 +169,30 @@ def main():
     # Load configuration
     config = load_config("CUSD")
     committee_id = config["boardDocsId"]
-    lookback_period_str = config["lookbackPeriod"]
     
-    # Calculate date range from lookback period
-    lookback_delta = parse_lookback_period(lookback_period_str)
-    cutoff_date = (datetime.today() - lookback_delta).date()
-    
-    print(f"Using committee ID: {committee_id}")
-    print(f"Looking back: {lookback_period_str} (from {cutoff_date} onwards)")
+    # Determine date range from config
+    if "lookbackStartDate" in config and config["lookbackStartDate"]:
+        # Use explicit start date as the upper bound (latest date)
+        upper_bound = datetime.strptime(config["lookbackStartDate"], "%Y-%m-%d").date()
+        
+        # Use lookback period to determine lower bound (earliest date)
+        if "lookbackPeriod" in config and config["lookbackPeriod"]:
+            lookback_delta = parse_lookback_period(config["lookbackPeriod"])
+            lower_bound = upper_bound - lookback_delta
+        else:
+            # No lookback period specified, use a large default (6 years)
+            lower_bound = upper_bound - timedelta(days=365 * 6)
+        
+        print(f"Using committee ID: {committee_id}")
+        print(f"Date range: {lower_bound} to {upper_bound}")
+    else:
+        # Fall back to lookback period from today
+        lookback_period_str = config["lookbackPeriod"]
+        lookback_delta = parse_lookback_period(lookback_period_str)
+        upper_bound = datetime.today().date()
+        lower_bound = upper_bound - lookback_delta
+        print(f"Using committee ID: {committee_id}")
+        print(f"Looking back: {lookback_period_str} (from {lower_bound} to {upper_bound})")
     
     OUT_DIR = pathlib.Path("downloads/CUSD")
     meeting_rows = get_meetings(committee_id)
@@ -155,7 +202,14 @@ def main():
         if not m["date"]:
             continue
         d = datetime.strptime(m["date"], "%Y%m%d").date()
-        if d < cutoff_date:
+        
+        # Skip meetings that are too old (before lower bound)
+        if d < lower_bound:
+            continue
+        
+        # Skip meetings that are after upper bound (after lookbackStartDate)
+        if d > upper_bound:
+            print(f"Skipping meeting after upper bound: {d} (after {upper_bound})")
             continue
 
         agenda = parse_agenda(m["meetingID"], committee_id)
@@ -175,6 +229,9 @@ def main():
             # Add agenda item number as prefix if available
             if fmeta.get("item_number"):
                 base_name = f"{fmeta['item_number']} - {base_name}"
+            
+            # Truncate filename to avoid "File name too long" errors
+            base_name = truncate_filename(base_name, max_length=200)
             
             safe_item = slug(fmeta["item_title"])[:120]
             dest = OUT_DIR / y / meeting_folder_name / safe_item / base_name
